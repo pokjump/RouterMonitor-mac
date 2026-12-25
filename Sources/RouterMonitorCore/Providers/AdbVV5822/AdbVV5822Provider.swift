@@ -2,6 +2,10 @@ import Foundation
 
 /// RouterProvider implementation for the ADB VV5822 ("epicentro" panel), firmware VV5822_NETIA_7.6.0.0010.
 public final class AdbVV5822Provider: RouterProvider, @unchecked Sendable {
+    public let kind = RouterKind.adb
+    public let capabilities = RouterCapabilities()
+    public var panelURL: URL? { options.baseAddress }
+
     let options: AdbVV5822Options
     let http: RouterHttpClient
     let logger: RouterLogger
@@ -13,6 +17,17 @@ public final class AdbVV5822Provider: RouterProvider, @unchecked Sendable {
     var loggedIn: Bool {
         get { stateLock.withLock { _loggedIn } }
         set { stateLock.withLock { _loggedIn = newValue } }
+    }
+
+    private var _knownWifiIds: Set<Int> = []
+    func recordWifiIds(_ ids: [Int]) -> [Int] {
+        stateLock.withLock {
+            for id in ids { _knownWifiIds.insert(id) }
+            if _knownWifiIds.isEmpty {
+                _knownWifiIds.formUnion([1, 3])
+            }
+            return _knownWifiIds.sorted()
+        }
     }
 
     public init(options: AdbVV5822Options, logger: RouterLogger = NullRouterLogger()) {
@@ -31,6 +46,9 @@ public final class AdbVV5822Provider: RouterProvider, @unchecked Sendable {
 
         let loginPageHtml = try await http.getHtml(options.loginPath)
         dumpIfEnabled(loginPageHtml, name: "login-page")
+        guard !options.password.isEmpty else {
+            throw RouterAuthError("Podaj hasło do panelu Netia w Ustawieniach.")
+        }
 
         let page = try AdbLoginPageParser.parse(html: loginPageHtml, baseAddress: options.baseAddress)
         let (userPwd, code998, code999) = LoginHash.computeLoginFields(password: options.password, nonce: page.nonce)
@@ -61,6 +79,15 @@ public final class AdbVV5822Provider: RouterProvider, @unchecked Sendable {
 
         loggedIn = true
         logger.info("AdbVV5822Provider", "Zalogowano pomyślnie.")
+    }
+
+    /// Whether this router's login page answers at `baseAddress` (nothing is sent to it).
+    public static func probe(baseAddress: URL, timeout: TimeInterval = 10) async -> Bool {
+        let client = RouterHttpClient(baseAddress: baseAddress, logger: NullRouterLogger(), timeout: timeout, maxRetries: 1)
+        guard let html = try? await client.getHtml(AdbVV5822Options(baseAddress: baseAddress, username: "", password: "").loginPath) else {
+            return false
+        }
+        return (try? AdbLoginPageParser.parse(html: html, baseAddress: baseAddress)) != nil
     }
 
     public func logout() async throws {

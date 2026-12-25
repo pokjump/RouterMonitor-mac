@@ -1,6 +1,13 @@
 import Foundation
 import RouterMonitorCore
 
+extension Error {
+    /// What to show as the connection status.
+    var connectionStatusText: String {
+        self is RouterPausedError || self is RouterAuthError ? localizedDescription : "Błąd połączenia: \(localizedDescription)"
+    }
+}
+
 struct DeviceStatusChange: Sendable {
     let device: NetworkDevice
     let isNew: Bool
@@ -16,6 +23,7 @@ final class PollingService: @unchecked Sendable {
     private let stateLock = NSLock()
     private var loopTask: Task<Void, Never>?
     private var isFirstPoll = true
+    private var consecutiveFailures = 0
     private var onlineDevices: [String: NetworkDevice] = [:]
 
     private var dataUpdatedHandlers: [@Sendable (RouterOverview, [NetworkDevice]) -> Void] = []
@@ -83,7 +91,10 @@ final class PollingService: @unchecked Sendable {
                 await self.pollOnce()
             }
             if Task.isCancelled { return }
-            try? await Task.sleep(nanoseconds: UInt64(interval * 1_000_000_000))
+            // After a failure try again soon at first (the Mac just woke up, Wi-Fi is coming back...).
+            let failures = stateLock.withLock { consecutiveFailures }
+            let pause = failures == 0 ? interval : min(interval, 5 * pow(2, Double(min(failures, 10) - 1)))
+            try? await Task.sleep(nanoseconds: UInt64(pause * 1_000_000_000))
         }
     }
 
@@ -105,11 +116,26 @@ final class PollingService: @unchecked Sendable {
             for h in handlers { h(overview, devices) }
 
             raiseConnectivityChanges(devices: devices, newMacs: Set(newMacs))
-            stateLock.withLock { isFirstPoll = false }
+            stateLock.withLock {
+                isFirstPoll = false
+                consecutiveFailures = 0
+            }
         } catch is CancellationError {
             return
         } catch {
-            logger.error("PollingService", "Odpytywanie routera nie powiodło się.", error: error)
+            if Task.isCancelled { return }
+            var error = error
+            if error is RouterPausedError || error is RouterAuthError {
+                stateLock.withLock { consecutiveFailures = 0 } // no hurry, waiting on purpose
+            } else {
+                stateLock.withLock { consecutiveFailures += 1 }
+                if await LocalNetworkPermission.isDenied() { error = RouterError(LocalNetworkPermission.deniedMessage) }
+            }
+            if error is RouterPausedError {
+                logger.info("PollingService", "Przerwa w odpytywaniu: \(error.localizedDescription)")
+            } else {
+                logger.error("PollingService", "Odpytywanie routera nie powiodło się.", error: error)
+            }
             let handlers = stateLock.withLock { pollFailedHandlers }
             for h in handlers { h(error) }
         }

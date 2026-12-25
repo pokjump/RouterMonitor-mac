@@ -9,6 +9,7 @@ struct RateLimitEntry: Sendable, Equatable {
     let downloadKbps: Int?
     let uploadKbps: Int?
     let isPriority: Bool
+    let isBlocked: Bool
 }
 
 struct PriorityInfo: Sendable, Equatable {
@@ -28,13 +29,16 @@ final class RateLimitService: @unchecked Sendable {
 
     private var limits: [DeviceRateLimit]?
     private var priority: DevicePriority?
+    private var blocks: [DeviceBlock] = []
     private var onlineDevices: [NetworkDevice] = []
     private var names: [String: String] = [:]
     private var ipSyncRunning = false
+    private var autoPriority: AutoPriorityTracker
     private var changedHandlers: [@Sendable () -> Void] = []
 
-    init(provider: RouterProvider, polling: PollingService, logger: RouterLogger) {
+    init(provider: RouterProvider, polling: PollingService, autoPriority: AutoPriorityRule, logger: RouterLogger) {
         self.provider = provider
+        self.autoPriority = AutoPriorityTracker(rule: autoPriority)
         self.logger = logger
         polling.onDataUpdated { [weak self] _, devices in
             self?.onDevicesUpdated(devices)
@@ -57,6 +61,7 @@ final class RateLimitService: @unchecked Sendable {
             }
             let priorityMac = priority?.mac.lowercased()
             func isPrio(_ mac: String) -> Bool { mac.lowercased() == priorityMac }
+            let blockedMacs = Set(blocks.map { $0.mac.lowercased() })
 
             var rows: [RateLimitEntry] = []
             for device in onlineDevices {
@@ -69,7 +74,8 @@ final class RateLimitService: @unchecked Sendable {
                     isOnline: true,
                     downloadKbps: limit?.downloadKbps,
                     uploadKbps: limit?.uploadKbps,
-                    isPriority: isPrio(mac)
+                    isPriority: isPrio(mac),
+                    isBlocked: blockedMacs.contains(mac.lowercased())
                 ))
             }
 
@@ -81,7 +87,8 @@ final class RateLimitService: @unchecked Sendable {
                     isOnline: false,
                     downloadKbps: limit.downloadKbps,
                     uploadKbps: limit.uploadKbps,
-                    isPriority: isPrio(limit.mac)
+                    isPriority: isPrio(limit.mac),
+                    isBlocked: blockedMacs.contains(limit.mac.lowercased())
                 ))
             }
 
@@ -93,11 +100,26 @@ final class RateLimitService: @unchecked Sendable {
                     isOnline: false,
                     downloadKbps: nil,
                     uploadKbps: nil,
-                    isPriority: true
+                    isPriority: true,
+                    isBlocked: blockedMacs.contains(p.mac.lowercased())
+                ))
+            }
+
+            for block in blocks where !rows.contains(where: { $0.mac.caseInsensitiveCompare(block.mac) == .orderedSame }) {
+                rows.append(RateLimitEntry(
+                    mac: block.mac,
+                    name: names[block.mac.lowercased()] ?? block.mac,
+                    ipAddress: block.ipAddress,
+                    isOnline: false,
+                    downloadKbps: nil,
+                    uploadKbps: nil,
+                    isPriority: false,
+                    isBlocked: true
                 ))
             }
 
             return rows.sorted { a, b in
+                if a.isBlocked != b.isBlocked { return a.isBlocked }
                 if a.isPriority != b.isPriority { return a.isPriority }
                 let aHas = a.downloadKbps != nil || a.uploadKbps != nil
                 let bHas = b.downloadKbps != nil || b.uploadKbps != nil
@@ -135,7 +157,7 @@ final class RateLimitService: @unchecked Sendable {
                 if downloadKbps == nil && uploadKbps == nil {
                     try await self.provider.removeRateLimit(mac: mac)
                 } else {
-                    guard let ip = self.currentIp(mac: mac) else {
+                    guard let ip = self.ruleIp(mac: mac) else {
                         throw RouterError("Urządzenie musi być teraz w sieci, żeby ustawić mu limit (potrzebny jest jego adres IP).")
                     }
                     try await self.provider.setRateLimit(mac: mac, ipAddress: ip, downloadKbps: downloadKbps, uploadKbps: uploadKbps)
@@ -181,6 +203,29 @@ final class RateLimitService: @unchecked Sendable {
         }
     }
 
+    func setBlocked(mac: String, blocked: Bool) async throws {
+        try await gate.withLock {
+            var thrown: Error?
+            do {
+                if blocked {
+                    if self.provider.capabilities.blockDisconnects, let ip = self.currentIp(mac: mac), WebServer.getLanIPv4Addresses().contains(ip) {
+                        throw RouterError("To jest Mac, na którym działa ta aplikacja – po zablokowaniu nie dałoby się go odblokować.")
+                    }
+                    guard let ip = self.ruleIp(mac: mac) else {
+                        throw RouterError("Urządzenie musi być teraz w sieci, żeby je zablokować (potrzebny jest jego adres IP).")
+                    }
+                    try await self.provider.blockDevice(mac: mac, ipAddress: ip)
+                } else {
+                    try await self.provider.unblockDevice(mac: mac)
+                }
+            } catch {
+                thrown = error
+            }
+            await self.reloadAfterChange()
+            if let thrown { throw thrown }
+        }
+    }
+
     private func reloadAfterChange() async {
         do {
             try await reload()
@@ -192,9 +237,11 @@ final class RateLimitService: @unchecked Sendable {
     private func reload() async throws {
         let newLimits = try await provider.getRateLimits()
         let newPriority = try await provider.getPriority()
+        let newBlocks = try await provider.getBlockedDevices()
         stateLock.withLock {
             limits = newLimits
             priority = newPriority
+            blocks = newBlocks
         }
         notifyChanged()
     }
@@ -207,11 +254,19 @@ final class RateLimitService: @unchecked Sendable {
             if let l = limits?.first(where: { $0.mac.caseInsensitiveCompare(mac) == .orderedSame }) {
                 return l.ipAddress
             }
+            if let b = blocks.first(where: { $0.mac.caseInsensitiveCompare(mac) == .orderedSame }) {
+                return b.ipAddress
+            }
             if let p = priority, p.mac.caseInsensitiveCompare(mac) == .orderedSame {
                 return p.ipAddress
             }
             return nil
         }
+    }
+
+    /// The address a rule has to be bound to; empty when this router needs none, nil when it's unknown.
+    private func ruleIp(mac: String) -> String? {
+        currentIp(mac: mac) ?? (provider.capabilities.rulesBoundToIp ? nil : "")
     }
 
     private func onDevicesUpdated(_ devices: [NetworkDevice]) {
@@ -239,11 +294,14 @@ final class RateLimitService: @unchecked Sendable {
         defer { stateLock.withLock { ipSyncRunning = false } }
 
         do {
-            if !isLoaded {
+            let capabilities = provider.capabilities
+            // A fast router can be asked every time, so changes made in its own panel show up too.
+            if !isLoaded || !capabilities.slowChanges {
                 try await refresh()
             }
+            guard capabilities.rulesBoundToIp else { return }
 
-            let (moved, movedPriority): ([(DeviceRateLimit, String)], DevicePriority?) = stateLock.withLock {
+            let (moved, movedPriority, movedBlocks): ([(DeviceRateLimit, String)], DevicePriority?, [DeviceBlock]) = stateLock.withLock {
                 func ipFor(_ mac: String) -> String? {
                     guard let dev = onlineDevices.first(where: { $0.macAddress?.caseInsensitiveCompare(mac) == .orderedSame }) else {
                         return nil
@@ -257,12 +315,23 @@ final class RateLimitService: @unchecked Sendable {
                 }
 
                 var mp: DevicePriority? = nil
-                if let p = priority, p.othersDownloadKbps != nil, p.othersUploadKbps != nil,
+                if let p = priority, !autoPriority.manages(p), p.othersDownloadKbps != nil, p.othersUploadKbps != nil,
                    let pIp = ipFor(p.mac), pIp != p.ipAddress
                 {
                     mp = p
                 }
-                return (m, mp)
+
+                let mb = blocks.filter { block in
+                    guard let newIp = ipFor(block.mac) else { return false }
+                    return newIp != block.ipAddress
+                }
+                return (m, mp, mb)
+            }
+
+            // Blocks first: a blocked device on a new IP would otherwise be back online.
+            for block in movedBlocks {
+                logger.warning("RateLimitService", "Zablokowane urządzenie \(block.mac) zmieniło adres IP z \(block.ipAddress ?? "?") - przenoszenie blokady.")
+                try await setBlocked(mac: block.mac, blocked: true)
             }
 
             for (limit, newIp) in moved {
@@ -274,8 +343,34 @@ final class RateLimitService: @unchecked Sendable {
                 logger.warning("RateLimitService", "Urządzenie z priorytetem \(mp.mac) zmieniło adres IP z \(mp.ipAddress ?? "?") - przenoszenie priorytetu.")
                 try await setPriority(mac: mp.mac, othersDownloadKbps: down, othersUploadKbps: up)
             }
+
+            if capabilities.priority { try await applyAutoPriority() }
+        } catch is CancellationError {
+            return
+        } catch let error as RouterPausedError {
+            logger.info("RateLimitService", "Limity nieodczytane: \(error.localizedDescription)")
         } catch {
             logger.error("RateLimitService", "Nie udało się zsynchronizować limitów prędkości z routerem.", error: error)
+        }
+    }
+
+    private func applyAutoPriority() async throws {
+        let action = stateLock.withLock { autoPriority.nextAction(online: onlineDevices, priority: priority) }
+        let rule = stateLock.withLock { autoPriority.rule }
+        do {
+            switch action {
+            case .none:
+                return
+            case .set(let mac):
+                logger.warning("RateLimitService", "Automatyczny priorytet: \(rule.deviceName) jest w sieci - włączanie.")
+                try await setPriority(mac: mac, othersDownloadKbps: rule.othersDownloadKbps, othersUploadKbps: rule.othersUploadKbps)
+            case .remove:
+                logger.warning("RateLimitService", "Automatyczny priorytet: \(rule.deviceName) zniknęło z sieci - wyłączanie.")
+                try await removePriority()
+            }
+        } catch {
+            stateLock.withLock { autoPriority.actionFailed() }
+            throw error
         }
     }
 

@@ -99,6 +99,10 @@
   .note { color: var(--muted); font-size: 13px; margin: 8px 0; }
   .msg { font-size: 13px; color: var(--muted); margin: 8px 0; min-height: 1.4em; }
 
+  .speed { margin-left: auto; padding-left: 10px; text-align: right; font-size: 12.5px; color: var(--muted);
+           font-variant-numeric: tabular-nums; white-space: nowrap; align-self: center; }
+  .speed.on { color: var(--accent); font-weight: 600; }
+
   /* Limits */
   .limit { padding: 12px; border-top: 1px solid var(--border); }
   .limit:first-child { border-top: 0; }
@@ -115,6 +119,13 @@
   .limit-actions.two { grid-template-columns: 1fr 1fr; }
   .limit-msg { font-size: 13px; color: var(--muted); margin-top: 6px; }
   .limit-msg.err { color: var(--danger); }
+  .limit-current.blocked { color: var(--danger); font-weight: 600; }
+  .wifi-row { display: flex; align-items: center; gap: 10px; padding: 10px 0; border-top: 1px solid var(--border); }
+  .wifi-row:first-child { border-top: 0; }
+  .wifi-row .grow { flex: 1; min-width: 0; }
+  .wifi-row .btn { min-width: 96px; }
+  .wifi-state { font-size: 13px; font-weight: 600; color: var(--accent); }
+  .wifi-state.off { color: var(--danger); }
   .tile.prio { margin: 10px 0; }
   .tile.prio .value { font-size: 15px; }
 
@@ -181,24 +192,25 @@
       <div class="tiles">
         <div class="tile down"><div class="label">POBIERANIE</div><div class="value" id="downstream">–</div></div>
         <div class="tile up"><div class="label">WYSYŁANIE</div><div class="value" id="upstream">–</div></div>
-        <div class="tile"><div class="label">CZAS PRACY</div><div class="value" id="uptime">–</div></div>
+        <div class="tile"><div class="label" id="uptime-label">CZAS PRACY</div><div class="value" id="uptime">–</div></div>
         <div class="tile"><div class="label">DNS</div><div class="value" id="dns">–</div></div>
-        <div class="tile wide"><div class="label">WAN IP / BRAMA</div><div class="value" id="wanIp">–</div><div class="sub" id="gateway"></div></div>
+        <div class="tile wide"><div class="label" id="ip-label">WAN IP / BRAMA</div><div class="value" id="wanIp">–</div><div class="sub" id="gateway"></div></div>
         <div class="tile wide"><div class="label">MODEL / FIRMWARE</div><div class="value" id="model">–</div><div class="sub" id="firmware"></div></div>
       </div>
 
       <div id="wifi" class="tiles" style="margin-top:10px"></div>
 
       <h2>Urządzenia w sieci <span id="device-count" class="sub" style="display:inline"></span></h2>
+      <div id="usage-note" class="note"></div>
       <div id="devices" class="list"><div class="empty">Brak danych.</div></div>
     </section>
 
     <section id="tab-limits" class="hidden">
-      <h2>Limity prędkości</h2>
-      <div class="note">Wpisz maksymalną prędkość w Mb/s (puste pole = bez limitu) i zapisz. Limit działa w routerze. Zapis trwa 1–2 minuty.</div>
+      <h2 id="limits-title">Limity prędkości</h2>
+      <div class="note" id="limits-note"></div>
       <button id="limits-refresh" class="btn block">Odśwież</button>
       <div id="limits-msg" class="msg"></div>
-      <div class="tile prio">
+      <div class="tile prio" id="prio-tile">
         <div class="label">PRIORYTET (GRA W CHMURZE)</div>
         <div class="value" id="prio-title">–</div>
         <div class="note">Pozostałe urządzenia razem dostają limit poniżej, a reszta łącza (ok. 38/6 Mb/s) zostaje dla urządzenia z priorytetem. Wybierz je przyciskiem „★ Priorytet” na liście.</div>
@@ -222,8 +234,15 @@
         <div class="note">Router zrestartuje się natychmiast - internet i WiFi będą niedostępne przez chwilę.</div>
       </div>
 
+      <h2>Sygnał Wi-Fi</h2>
+      <div class="tile">
+        <div id="wifi-radios"><div class="empty">Wczytywanie...</div></div>
+        <div id="wifi-msg" class="note"></div>
+        <div class="note">Każda zmiana wymaga potwierdzenia. Jeśli ten telefon jest na sieci, którą wyłączysz, straci połączenie z aplikacją.</div>
+      </div>
+
       <h2>Nieaktywne urządzenia</h2>
-      <div class="btn-row">
+      <div class="btn-row" id="inactive-buttons">
         <button id="inactive-refresh" class="btn">Odśwież</button>
         <button id="inactive-delete" class="btn danger">Usuń zaznaczone</button>
         <button id="inactive-all" class="btn">Zaznacz wszystkie</button>
@@ -244,7 +263,7 @@
     </button>
     <button id="nav-limits" data-tab="limits">
       <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 14l4-4"/><path d="M3.34 19a10 10 0 1 1 17.32 0"/></svg>
-      Limity
+      <span id="nav-limits-text">Limity</span>
     </button>
     <button id="nav-manage" data-tab="manage">
       <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
@@ -318,13 +337,49 @@
     showLogin();
   });
 
+  // ---- What this router can do ----
+  let caps = { limits: true, priority: true, blocking: true, blockDisconnects: false, removal: true, rename: false, slow: true };
+  let capsKey = '';
+  const slow = text => caps.slow ? ' (' + text + ')' : '';
+
+  function applyCaps(c, mode) {
+    const key = JSON.stringify([c, mode]);
+    if (!c || key === capsKey) return;
+    capsKey = key;
+    caps = c;
+    $('limits-title').textContent = caps.limits ? 'Limity prędkości' : 'Blokady urządzeń';
+    $('nav-limits-text').textContent = caps.limits ? 'Limity' : 'Blokady';
+    $('limits-note').textContent = caps.limits
+      ? 'Wpisz maksymalną prędkość w Mb/s (puste pole = bez limitu) i zapisz. Limit działa w routerze.' + (caps.slow ? ' Zapis trwa 1–2 minuty.' : '')
+      : 'Blokada działa w routerze.' + (mode ? ' W trybie „' + mode + '” router nie oferuje limitów prędkości.' : '');
+    $('prio-tile').classList.toggle('hidden', !caps.priority);
+    ['inactive-delete', 'inactive-all', 'inactive-none'].forEach(id => $(id).classList.toggle('hidden', !caps.removal));
+    limitRows.forEach(updateLimitRow);
+    if (inactiveLoaded) renderInactive();
+  }
+
+  async function renameDevice(d) {
+    const name = (prompt('Nowa nazwa urządzenia:', d.name) || '').trim();
+    if (!name || name === d.name) return;
+    try {
+      await api('/api/rename', { method: 'POST', body: JSON.stringify({ mac: d.mac, name }) });
+      await refresh();
+    } catch (err) {
+      if (err instanceof Unauthorized) return showLogin();
+      alert('Nie udało się zmienić nazwy: ' + err.message);
+    }
+  }
+
   // ---- Dashboard ----
   function renderState(s) {
+    applyCaps(s.caps, s.workMode);
     $('dot').classList.toggle('on', !!s.online);
     $('head-status').textContent = s.status + (s.lastUpdated ? ' · ' + s.lastUpdated : '');
     $('downstream').textContent = dash(s.downstream);
     $('upstream').textContent = dash(s.upstream);
-    $('uptime').textContent = dash(s.uptime);
+    $('uptime-label').textContent = !s.uptime && s.workMode ? 'TRYB PRACY' : 'CZAS PRACY';
+    $('uptime').textContent = dash(s.uptime || s.workMode);
+    $('ip-label').textContent = s.isGateway === false ? 'IP ROUTERA / BRAMA' : 'WAN IP / BRAMA';
     $('dns').textContent = dash(s.dns);
     $('wanIp').textContent = dash(s.wanIp);
     $('gateway').textContent = s.gateway || '';
@@ -334,7 +389,7 @@
     const wifi = $('wifi');
     wifi.replaceChildren(...(s.wifi || []).map(b => {
       const t = el('div', 'tile');
-      t.append(el('div', 'label', b.title), el('div', 'value', dash(b.ssid)), el('div', 'sub', b.encryption || ''));
+      t.append(el('div', 'label', b.title), el('div', 'value', dash(b.ssid)), el('div', 'sub', meta([b.state, b.encryption])));
       return t;
     }));
     wifi.classList.toggle('hidden', !(s.wifi && s.wifi.length));
@@ -349,10 +404,31 @@
         const row = el('div', 'row');
         const main = el('div', 'row-main');
         main.append(el('div', 'row-name', d.name), el('div', 'row-meta', meta([d.ip, d.mac])), el('div', 'row-meta', d.connection || ''));
+        if (caps.rename && d.mac) {
+          main.style.cursor = 'pointer';
+          main.title = 'Zmień nazwę';
+          main.addEventListener('click', () => renameDevice(d));
+        }
         row.append(main);
+        const busy = (d.downBps || 0) >= 100000 || (d.upBps || 0) >= 100000;
+        const speed = el('div', 'speed' + (busy ? ' on' : ''));
+        speed.append(el('div', '', '↓ ' + rate(d.downBps)), el('div', '', '↑ ' + rate(d.upBps)));
+        row.append(speed);
         return row;
       }));
     }
+    $('usage-note').textContent = s.usageUpdated
+      ? 'Bieżąca prędkość urządzeń · odczyt ' + s.usageUpdated + (caps.rename ? ' · dotknij nazwy, aby ją zmienić' : '')
+      : 'Pomiar prędkości urządzeń: pierwszy odczyt za ok. 10–20 s...';
+  }
+
+  // Bits per second → "2,9 Mb/s" / "850 kb/s" / "0"; null = not measured yet.
+  function rate(bps) {
+    if (bps == null) return '–';
+    if (bps < 1000) return '0';
+    if (bps < 1e6) return Math.round(bps / 1000) + ' kb/s';
+    if (bps < 1e7) return (bps / 1e6).toFixed(1).replace('.', ',') + ' Mb/s';
+    return Math.round(bps / 1e6) + ' Mb/s';
   }
 
   async function refresh() {
@@ -392,6 +468,7 @@
     });
     window.scrollTo(0, 0);
     if (name === 'manage' && !inactiveLoaded) loadInactive();
+    if (name === 'manage' && !wifiLoaded) loadWifi();
     if (name === 'limits' && !limitsLoaded) loadLimits(false);
   }
   document.querySelectorAll('nav button').forEach(b => b.addEventListener('click', () => selectTab(b.dataset.tab)));
@@ -437,12 +514,21 @@
     const save = el('button', 'btn primary', 'Zapisz');
     const remove = el('button', 'btn', 'Usuń limit');
     const prio = el('button', 'btn', '★ Priorytet');
+    const block = el('button', 'btn danger', '⛔ Zablokuj internet');
     actions.append(save, remove);
     const msg = el('div', 'limit-msg');
-    box.append(name, meta, cur, inputs, actions, prio, msg);
-    prio.style.marginTop = '8px';
-    prio.style.width = '100%';
-    row.el = { box, name, meta, cur, din, uin, save, remove, prio, actions, msg };
+    box.append(name, meta, cur, inputs, actions, prio, block, msg);
+    [prio, block].forEach(b => { b.style.marginTop = '8px'; b.style.width = '100%'; });
+    row.el = { box, name, meta, cur, inputs, din, uin, save, remove, prio, block, actions, msg };
+    block.addEventListener('click', () => {
+      const blocking = !row.entry.blocked;
+      const q = !blocking ? 'Odblokować ' + row.entry.name + '?'
+        : caps.blockDisconnects
+          ? 'Zablokować ' + row.entry.name + '?\n\nRouter odłączy to urządzenie od sieci i nie wpuści, dopóki go nie odblokujesz. Nie blokuj tak tego telefonu ani komputera z aplikacją.'
+          : 'Zablokować internet dla ' + row.entry.name + '?\n\nUrządzenie zostanie w sieci domowej, ale straci dostęp do internetu, dopóki go nie odblokujesz.';
+      if (!confirm(q)) return;
+      changeBlock(row, blocking);
+    });
     prio.addEventListener('click', () => {
       if (!confirm('Dać priorytet urządzeniu ' + row.entry.name + '? Pozostałe urządzenia razem dostaną limit z ramki „Priorytet”.')) return;
       changePriority(row.entry.mac);
@@ -469,9 +555,18 @@
     const has = e.downKbps != null || e.upKbps != null;
     x.name.textContent = e.name;
     x.meta.textContent = meta2(e);
-    x.cur.textContent = (e.priority ? '★ Priorytet · ' : '') + currentText(e);
+    x.cur.textContent = caps.limits
+      ? (e.blocked ? '⛔ Zablokowane · ' : '') + (e.priority ? '★ Priorytet · ' : '') + currentText(e)
+      : (e.blocked ? '⛔ Zablokowane' : 'Bez blokady');
+    x.inputs.classList.toggle('hidden', !caps.limits);
+    x.actions.classList.toggle('hidden', !caps.limits);
+    x.block.classList.toggle('hidden', !caps.blocking);
     x.cur.classList.toggle('on', has || e.priority);
-    x.prio.classList.toggle('hidden', !!e.priority);
+    x.cur.classList.toggle('blocked', !!e.blocked);
+    x.block.textContent = e.blocked ? 'Odblokuj' : (caps.blockDisconnects ? '⛔ Zablokuj' : '⛔ Zablokuj internet');
+    x.block.classList.toggle('danger', !e.blocked);
+    x.block.disabled = row.busy;
+    x.prio.classList.toggle('hidden', !!e.priority || !caps.priority);
     x.prio.disabled = prioBusy;
     x.remove.classList.toggle('hidden', !has);
     x.actions.classList.toggle('two', has);
@@ -499,11 +594,11 @@
     if (!limitRows.length) list.replaceChildren(el('div', 'empty', 'Brak urządzeń.'));
     else list.replaceChildren(...limitRows.map(r => r.el.box));
     const n = limitRows.filter(r => r.entry.downKbps != null || r.entry.upKbps != null).length;
-    $('limits-msg').textContent = n ? 'Limity ustawione dla ' + n + ' urządzeń.' : 'Żadne urządzenie nie ma limitu.';
+    $('limits-msg').textContent = !caps.limits ? '' : n ? 'Limity ustawione dla ' + n + ' urządzeń.' : 'Żadne urządzenie nie ma limitu.';
   }
 
   async function loadLimits(refresh) {
-    $('limits-msg').textContent = 'Wczytywanie limitów z routera...';
+    $('limits-msg').textContent = 'Wczytywanie z routera...';
     $('limits-refresh').disabled = true;
     try {
       renderLimits(await api('/api/limits' + (refresh ? '?refresh=true' : '')));
@@ -545,7 +640,7 @@
     }
     prioBusy = true;
     renderPriority(prioCurrent);
-    setPrioMsg((mac ? 'Zapisywanie priorytetu w routerze...' : 'Wyłączanie priorytetu...') + ' (to trwa 2–3 minuty)');
+    setPrioMsg((mac ? 'Zapisywanie priorytetu w routerze...' : 'Wyłączanie priorytetu...') + slow('to trwa 2–3 minuty'));
     try {
       await api('/api/priority', { method: 'POST', body: JSON.stringify(body) });
       prioDirty = false;
@@ -570,7 +665,7 @@
   async function changeLimit(row, downKbps, upKbps) {
     row.busy = true;
     updateLimitRow(row);
-    setRowMsg(row, (downKbps == null && upKbps == null ? 'Usuwanie limitu...' : 'Zapisywanie w routerze...') + ' (to trwa 1–2 minuty)');
+    setRowMsg(row, (downKbps == null && upKbps == null ? 'Usuwanie limitu...' : 'Zapisywanie w routerze...') + slow('to trwa 1–2 minuty'));
     try {
       await api('/api/limits', { method: 'POST', body: JSON.stringify({ mac: row.entry.mac, downKbps, upKbps }) });
       row.dirty = false;
@@ -584,7 +679,68 @@
     }
   }
 
+  async function changeBlock(row, blocked) {
+    row.busy = true;
+    updateLimitRow(row);
+    setRowMsg(row, (blocked ? 'Blokowanie...' : 'Odblokowywanie...') + slow('to może potrwać kilka minut'));
+    try {
+      await api('/api/block', { method: 'POST', body: JSON.stringify({ mac: row.entry.mac, blocked }) });
+      setRowMsg(row, blocked ? 'Zablokowane.' : 'Odblokowane.');
+    } catch (err) {
+      if (err instanceof Unauthorized) { row.busy = false; return showLogin(); }
+      setRowMsg(row, 'Błąd: ' + err.message, true);
+    } finally {
+      row.busy = false;
+      await loadLimits(false);
+    }
+  }
+
   $('limits-refresh').addEventListener('click', () => loadLimits(true));
+
+  // ---- Wi-Fi on/off ----
+  let wifiLoaded = false;
+
+  async function loadWifi() {
+    try {
+      renderWifi(await api('/api/wifi'));
+      wifiLoaded = true;
+      $('wifi-msg').textContent = '';
+    } catch (err) {
+      if (err instanceof Unauthorized) return showLogin();
+      $('wifi-msg').textContent = 'Błąd wczytywania Wi-Fi: ' + err.message;
+    }
+  }
+
+  function renderWifi(radios) {
+    const list = $('wifi-radios');
+    if (!radios.length) { list.replaceChildren(el('div', 'empty', 'Brak sieci Wi-Fi.')); return; }
+    list.replaceChildren(...radios.map(r => {
+      const row = el('div', 'wifi-row');
+      const info = el('div', 'grow');
+      info.append(el('div', 'row-name', r.band + (r.ssid ? ' · ' + r.ssid : '')),
+                  el('div', 'wifi-state' + (r.enabled ? '' : ' off'), r.enabled ? 'Włączona' : 'Wyłączona'));
+      const btn = el('button', 'btn' + (r.enabled ? '' : ' primary'), r.enabled ? 'Wyłącz' : 'Włącz');
+      btn.addEventListener('click', async () => {
+        const q = r.enabled
+          ? 'Wyłączyć sieć Wi-Fi ' + r.band + ' (' + r.ssid + ')?\n\nWszystkie urządzenia na tej sieci stracą połączenie - także ten telefon, jeśli jest na niej.'
+          : 'Włączyć sieć Wi-Fi ' + r.band + ' (' + r.ssid + ')?'
+            + (r.open ? '\n\nUwaga: ta sieć nie ma hasła – połączy się z nią każdy w zasięgu.' : '');
+        if (!confirm(q)) return;
+        btn.disabled = true;
+        $('wifi-msg').textContent = (r.enabled ? 'Wyłączanie ' : 'Włączanie ') + r.band + '...';
+        try {
+          await api('/api/wifi', { method: 'POST', body: JSON.stringify({ id: r.id, enabled: !r.enabled }) });
+          $('wifi-msg').textContent = 'Wi-Fi ' + r.band + (r.enabled ? ' wyłączone.' : ' włączone.');
+        } catch (err) {
+          if (err instanceof Unauthorized) return showLogin();
+          $('wifi-msg').textContent = 'Błąd: ' + err.message;
+        }
+        await loadWifi();
+      });
+      row.append(info, btn);
+      return row;
+    }));
+  }
 
   // ---- Management ----
   $('reboot').addEventListener('click', async () => {
@@ -613,6 +769,7 @@
       cb.checked = d.selected;
       cb.disabled = deleting;
       cb.addEventListener('change', () => { d.selected = cb.checked; });
+      cb.classList.toggle('hidden', !caps.removal);
       const main = el('div', 'row-main');
       main.append(el('div', 'row-name', d.name), el('div', 'row-meta', meta([d.ip, d.mac, d.connection])));
       row.append(cb, main);
@@ -626,7 +783,7 @@
   }
 
   async function loadInactive() {
-    $('inactive-msg').textContent = 'Wczytywanie... (router odpowiada wolno)';
+    $('inactive-msg').textContent = 'Wczytywanie...' + slow('router odpowiada wolno');
     $('inactive-refresh').disabled = true;
     try {
       const data = await api('/api/inactive');

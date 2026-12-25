@@ -29,6 +29,17 @@ struct RouterMonitorCLI {
             ? (FileManager.default.currentDirectoryPath as NSString).appendingPathComponent("dumps")
             : nil
 
+        let logger = ConsoleLogger()
+
+        if env["ROUTER_TYPE"]?.lowercased() == "tplink" {
+            let password = env["ROUTER_PASSWORD"] ?? ""
+            exit(await run(TPLinkProvider(
+                options: TPLinkOptions(address: env["ROUTER_BASEURL"] ?? "", rawDumpDirectory: dumpDir),
+                logger: logger,
+                password: { password }
+            ), logger: logger))
+        }
+
         let options = AdbVV5822Options(
             baseAddress: baseURL,
             username: env["ROUTER_USERNAME"] ?? "admin",
@@ -36,9 +47,10 @@ struct RouterMonitorCLI {
             rawDumpDirectory: dumpDir
         )
 
-        let logger = ConsoleLogger()
-        let provider = AdbVV5822Provider(options: options, logger: logger)
+        exit(await run(AdbVV5822Provider(options: options, logger: logger), logger: logger))
+    }
 
+    private static func run(_ provider: RouterProvider, logger: RouterLogger) async -> Int32 {
         var exitCode: Int32 = 0
         do {
             try await provider.login()
@@ -54,7 +66,7 @@ struct RouterMonitorCLI {
         }
 
         try? await provider.logout()
-        exit(exitCode)
+        return exitCode
     }
 
     private static func printOverview(_ overview: RouterOverview) {

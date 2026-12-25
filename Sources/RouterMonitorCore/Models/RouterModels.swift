@@ -2,9 +2,15 @@ import Foundation
 
 public struct RouterOverview: Sendable, Equatable {
     public let sections: [InfoSection]
+    /// Whether the router itself sees the internet; nil when it doesn't say.
+    public let internetOnline: Bool?
+    /// False for an access point: it has no internet connection of its own.
+    public let isGateway: Bool
 
-    public init(sections: [InfoSection]) {
+    public init(sections: [InfoSection], internetOnline: Bool? = nil, isGateway: Bool = true) {
         self.sections = sections
+        self.isGateway = isGateway
+        self.internetOnline = internetOnline
     }
 
     public func find(_ labelCandidates: String...) -> String? {
@@ -32,6 +38,7 @@ public struct RouterOverview: Sendable, Equatable {
     }
 
     public var model: String? { find("model") }
+    public var workMode: String? { find("tryb pracy") }
     public var firmware: String? { find("firmware", "wersja oprogramowania", "software version") }
     public var mac: String? { find("mac", "adres mac") }
     public var uptime: String? { find("uptime", "czas pracy", "czas działania", "czas od włączenia") }
@@ -119,5 +126,54 @@ public struct DevicePriority: Sendable, Equatable {
         self.ipAddress = ipAddress
         self.othersDownloadKbps = othersDownloadKbps
         self.othersUploadKbps = othersUploadKbps
+    }
+}
+
+public struct DeviceBlock: Sendable, Equatable {
+    public let mac: String
+    public let ipAddress: String?
+
+    public init(mac: String, ipAddress: String?) {
+        self.mac = mac
+        self.ipAddress = ipAddress
+    }
+}
+
+public struct WifiRadio: Sendable, Equatable, Identifiable {
+    public let id: Int
+    public let title: String
+    public let band: String
+    public let ssid: String?
+    public let enabled: Bool
+    /// The network has no password.
+    public let isOpen: Bool
+
+    public init(id: Int, title: String, band: String, ssid: String?, enabled: Bool, isOpen: Bool = false) {
+        self.id = id
+        self.title = title
+        self.band = band
+        self.ssid = ssid
+        self.enabled = enabled
+        self.isOpen = isOpen
+    }
+}
+
+public struct ConnectionCounter: Sendable, Equatable {
+    public let protocolName: String
+    public let lanEndpoint: String
+    public let remoteEndpoint: String
+    public let lanIp: String
+    public let txBytes: Int64
+    public let rxBytes: Int64
+
+    public var key: String { "\(protocolName)|\(lanEndpoint)|\(remoteEndpoint)" }
+
+    public init(protocolName: String, lanEndpoint: String, remoteEndpoint: String, lanIp: String, txBytes: Int64, rxBytes: Int64) {
+        self.protocolName = protocolName
+        self.lanEndpoint = lanEndpoint
+        self.remoteEndpoint = remoteEndpoint
+        self.lanIp = lanIp
+        self.txBytes = txBytes
+        self.rxBytes = rxBytes
     }
 }

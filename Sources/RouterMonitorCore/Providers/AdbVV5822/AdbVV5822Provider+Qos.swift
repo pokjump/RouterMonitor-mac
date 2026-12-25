@@ -117,7 +117,7 @@ extension AdbVV5822Provider {
         try await keepPriorityClassesLast()
     }
 
-    func ensurePolicer(name: String, kbps: Int) async throws -> Int {
+    func ensurePolicer(name: String, kbps: Int, dropAll: Bool = false) async throws -> Int {
         let listHtml = try await getQosHtml("\(Self.qosBase)/policers")
         let before = QosPageParser.parsePolicers(html: listHtml)
         var instance = before.first(where: { $0.name == name })?.instance
@@ -142,7 +142,7 @@ extension AdbVV5822Provider {
             fields["meter"] = "stb"
             fields["cir"] = String(kbps)
             fields["cbs"] = String(max(30_000, kbps * 125 / 10))
-            fields["act_green"] = "null"
+            fields["act_green"] = dropAll ? "drop" : "null"
             fields["act_yellow"] = "drop"
             fields["act_red"] = "drop"
             fields["apply"] = "Zastosuj"

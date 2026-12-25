@@ -40,7 +40,8 @@ public actor RouterHttpClient {
         self.defaultTimeout = timeout
 
         let config = URLSessionConfiguration.ephemeral
-        config.httpCookieStorage = HTTPCookieStorage()
+        // Keep ephemeral's built-in in-memory HTTPCookieStorage — calling HTTPCookieStorage()
+        // directly on macOS creates an unbacked instance that silently drops all cookies.
         config.httpCookieAcceptPolicy = .always
         config.httpShouldSetCookies = true
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -68,6 +69,11 @@ public actor RouterHttpClient {
     }
 
     public func postForm(_ path: String, fields: [String: String], timeout: TimeInterval? = nil) async throws -> String {
+        let ordered = fields.sorted(by: { $0.key < $1.key }).map { ($0.key, $0.value) }
+        return try await postForm(path, fields: ordered, timeout: timeout)
+    }
+
+    public func postForm(_ path: String, fields: [(String, String)], timeout: TimeInterval? = nil) async throws -> String {
         let url = try resolveURL(path)
         let bodyData = Self.encodeForm(fields)
         return try await sendWithRetry(path: path, timeout: timeout) { attemptTimeout in
@@ -146,10 +152,13 @@ public actor RouterHttpClient {
     }
 
     public static func encodeForm(_ fields: [String: String]) -> Data {
+        encodeForm(fields.sorted(by: { $0.key < $1.key }).map { ($0.key, $0.value) })
+    }
+
+    public static func encodeForm(_ fields: [(String, String)]) -> Data {
         var allowed = CharacterSet.alphanumerics
         allowed.insert(charactersIn: "-._*")
         let encoded = fields
-            .sorted(by: { $0.key < $1.key })
             .map { key, value -> String in
                 let k = (key.addingPercentEncoding(withAllowedCharacters: allowed) ?? key)
                     .replacingOccurrences(of: "%20", with: "+")

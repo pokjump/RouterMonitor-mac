@@ -18,6 +18,24 @@ enum SidebarSection: String, CaseIterable, Identifiable {
     }
 }
 
+/// Holds the current view model: switching routers or saving settings replaces it, while the window
+/// (and the selected sidebar section) stays.
+@MainActor
+final class AppModel: ObservableObject {
+    @Published var vm: MainViewModel
+
+    init(vm: MainViewModel) { self.vm = vm }
+}
+
+struct RootView: View {
+    @ObservedObject var model: AppModel
+    let onOpenSettings: () -> Void
+
+    var body: some View {
+        MainWindowView(vm: model.vm, onOpenSettings: onOpenSettings)
+    }
+}
+
 struct MainWindowView: View {
     @ObservedObject var vm: MainViewModel
     let onOpenSettings: () -> Void
@@ -26,6 +44,10 @@ struct MainWindowView: View {
     @State private var deviceSearch = ""
     @State private var showRebootConfirm = false
     @State private var showDeleteConfirm = false
+    @State private var blockConfirmRow: RateLimitRow?
+    @State private var wifiConfirmRow: WifiRadioRow?
+    @State private var renameDevice: NetworkDevice?
+    @State private var renameText = ""
     @State private var alertMessage: String?
     @State private var copiedField: String?
 
@@ -72,6 +94,15 @@ struct MainWindowView: View {
                 .disabled(vm.isRetrying)
 
                 Button {
+                    Task { await vm.openPanel() }
+                } label: {
+                    Label("Panel routera", systemImage: "safari")
+                }
+                .help(vm.routerKind == .tplink
+                    ? "Otwórz panel routera w przeglądarce (aplikacja wyloguje się na 10 minut)"
+                    : "Otwórz panel routera w przeglądarce")
+
+                Button {
                     onOpenSettings()
                 } label: {
                     Label("Ustawienia", systemImage: "gearshape")
@@ -101,10 +132,62 @@ struct MainWindowView: View {
             let count = vm.inactiveDevices.filter { $0.isSelected && $0.device.hostId != nil }.count
             Text("Usunąć \(count) zaznaczonych nieaktywnych urządzeń z listy znanych urządzeń routera?")
         }
+        .alert("Zmień nazwę urządzenia", isPresented: Binding(get: { renameDevice != nil }, set: { if !$0 { renameDevice = nil } }), presenting: renameDevice) { device in
+            TextField("Nazwa", text: $renameText)
+            Button("Anuluj", role: .cancel) { renameDevice = nil }
+            Button("Zapisz") {
+                let name = renameText
+                renameDevice = nil
+                Task {
+                    if let err = await vm.rename(device, to: name) {
+                        alertMessage = "Nie udało się zmienić nazwy: \(err)"
+                    }
+                }
+            }
+        } message: { device in
+            Text("Nowa nazwa dla „\(device.name)” zostanie zapisana w routerze.")
+        }
         .alert("Router Monitor", isPresented: Binding(get: { alertMessage != nil }, set: { if !$0 { alertMessage = nil } })) {
             Button("OK", role: .cancel) { alertMessage = nil }
         } message: {
             Text(alertMessage ?? "")
+        }
+        .alert(
+            blockConfirmRow?.isBlocked == true ? "Odblokuj urządzenie" : "Zablokuj urządzenie",
+            isPresented: Binding(get: { blockConfirmRow != nil }, set: { if !$0 { blockConfirmRow = nil } }),
+            presenting: blockConfirmRow
+        ) { row in
+            Button("Anuluj", role: .cancel) { blockConfirmRow = nil }
+            Button(row.isBlocked ? "Odblokuj" : "Zablokuj", role: row.isBlocked ? nil : .destructive) {
+                blockConfirmRow = nil
+                Task { await vm.toggleBlock(row) }
+            }
+        } message: { row in
+            if row.isBlocked {
+                Text("Odblokować urządzenie „\(row.name)”?")
+            } else if vm.capabilities.blockDisconnects {
+                Text("Zablokować urządzenie „\(row.name)”?\n\nRouter odłączy je od sieci i nie wpuści, dopóki go nie odblokujesz. Blokada działa w routerze, także przy wyłączonym komputerze. Nie blokuj w ten sposób tego Maca.")
+            } else {
+                Text("Zablokować internet dla urządzenia „\(row.name)”?\n\nUrządzenie zostanie w sieci domowej, ale straci dostęp do internetu, dopóki go nie odblokujesz. Blokada działa w routerze, także przy wyłączonym komputerze.")
+            }
+        }
+        .alert(
+            wifiConfirmRow?.enabled == true ? "Wyłącz Wi-Fi" : "Włącz Wi-Fi",
+            isPresented: Binding(get: { wifiConfirmRow != nil }, set: { if !$0 { wifiConfirmRow = nil } }),
+            presenting: wifiConfirmRow
+        ) { row in
+            Button("Anuluj", role: .cancel) { wifiConfirmRow = nil }
+            Button(row.enabled ? "Wyłącz" : "Włącz", role: row.enabled ? .destructive : nil) {
+                wifiConfirmRow = nil
+                Task { await vm.toggleWifi(row) }
+            }
+        } message: { row in
+            if row.enabled {
+                Text("Wyłączyć sieć Wi-Fi \(row.band) (\(row.ssid))?\n\nWszystkie urządzenia połączone z tą siecią stracą połączenie. Jeśli ten Mac albo telefon jest na tej sieci, włączysz ją z powrotem tylko z urządzenia podłączonego inaczej (kabel albo druga sieć Wi-Fi).")
+            } else {
+                Text("Włączyć sieć Wi-Fi \(row.band) (\(row.ssid))?" + (row.isOpen
+                    ? "\n\nUwaga: ta sieć nie ma hasła – połączy się z nią każdy w zasięgu. Hasło ustawisz w panelu routera." : ""))
+            }
         }
     }
 
@@ -114,7 +197,7 @@ struct MainWindowView: View {
         List(SidebarSection.allCases, selection: $selection) { section in
             NavigationLink(value: section) {
                 HStack {
-                    Label(section.rawValue, systemImage: section.symbol)
+                    Label(title(of: section), systemImage: symbol(of: section))
                     Spacer()
                     if let badge = sidebarBadge(for: section) {
                         Text(badge)
@@ -133,14 +216,14 @@ struct MainWindowView: View {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
                     Circle()
-                        .fill(vm.isOnline ? Color.green : Color.red)
+                        .fill(statusColor)
                         .frame(width: 8, height: 8)
-                        .shadow(color: (vm.isOnline ? Color.green : Color.red).opacity(0.6), radius: 4)
-                    Text(vm.isOnline ? "Połączono" : "Brak połączenia")
+                        .shadow(color: statusColor.opacity(0.6), radius: 4)
+                    Text(vm.isOnline ? "Połączono" : (vm.isPaused ? "Przerwa" : "Brak połączenia"))
                         .font(.caption.weight(.semibold))
                     Spacer()
                 }
-                Text(vm.model == "–" ? "ADB VV5822" : vm.model)
+                Text(vm.routerName)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
@@ -156,12 +239,24 @@ struct MainWindowView: View {
         }
     }
 
+    private func title(of section: SidebarSection) -> String {
+        section == .limits && !vm.capabilities.rateLimits ? "Blokady" : section.rawValue
+    }
+
+    private func symbol(of section: SidebarSection) -> String {
+        section == .limits && !vm.capabilities.rateLimits ? "hand.raised" : section.symbol
+    }
+
+    private var statusColor: Color {
+        vm.isOnline ? .green : (vm.isPaused ? .orange : .red)
+    }
+
     private func sidebarBadge(for section: SidebarSection) -> String? {
         switch section {
         case .dashboard:
             return vm.devices.isEmpty ? nil : "\(vm.devices.count)"
         case .limits:
-            let active = vm.rateLimitRows.filter(\.hasLimit).count + (vm.hasPriority ? 1 : 0)
+            let active = vm.rateLimitRows.filter { $0.hasLimit || $0.isBlocked }.count + (vm.hasPriority ? 1 : 0)
             return active > 0 ? "\(active)" : nil
         case .manage:
             return vm.inactiveDevices.isEmpty ? nil : "\(vm.inactiveDevices.count)"
@@ -173,7 +268,7 @@ struct MainWindowView: View {
     private var statusPill: some View {
         HStack(spacing: 7) {
             Circle()
-                .fill(vm.isOnline ? Color.green : Color.red)
+                .fill(statusColor)
                 .frame(width: 8, height: 8)
             Text(vm.statusMessage)
                 .font(.caption.weight(.medium))
@@ -187,7 +282,8 @@ struct MainWindowView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 5)
-        .liquidGlassCapsule(tint: vm.isOnline ? .green.opacity(0.10) : .red.opacity(0.12))
+        .liquidGlassCapsule(tint: statusColor.opacity(0.11))
+        .help(vm.statusMessage)
     }
 
     private var connectingBanner: some View {
@@ -214,7 +310,7 @@ struct MainWindowView: View {
 
     // MARK: - 1. Pulpit (Dashboard)
 
-    private var filteredDevices: [NetworkDevice] {
+    private var filteredDevices: [DeviceRow] {
         let q = deviceSearch.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !q.isEmpty else { return vm.devices }
         return vm.devices.filter { d in
@@ -268,15 +364,25 @@ struct MainWindowView: View {
                             symbol: "wifi.router",
                             accent: .indigo
                         )
+                        if vm.uptime == "–", let mode = vm.workMode {
+                            MetricGlassCard(
+                                title: "Tryb pracy",
+                                value: mode,
+                                subtitle: nil,
+                                symbol: "point.3.connected.trianglepath.dotted",
+                                accent: .teal
+                            )
+                        } else {
+                            MetricGlassCard(
+                                title: "Czas pracy",
+                                value: vm.uptime,
+                                subtitle: vm.workMode,
+                                symbol: "clock",
+                                accent: .teal
+                            )
+                        }
                         MetricGlassCard(
-                            title: "Czas pracy",
-                            value: vm.uptime,
-                            subtitle: nil,
-                            symbol: "clock",
-                            accent: .teal
-                        )
-                        MetricGlassCard(
-                            title: "WAN IP / Brama",
+                            title: vm.isGateway ? "WAN IP / Brama" : "IP routera / Brama",
                             value: vm.wanIp,
                             subtitle: vm.gateway,
                             symbol: "globe",
@@ -331,6 +437,10 @@ struct MainWindowView: View {
                         .liquidGlassCapsule()
                     }
 
+                    Text(vm.usageStatus)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
                     VStack(spacing: 0) {
                         if filteredDevices.isEmpty {
                             ContentUnavailableView(
@@ -340,15 +450,17 @@ struct MainWindowView: View {
                             )
                             .padding(.vertical, 28)
                         } else {
-                            ForEach(Array(filteredDevices.enumerated()), id: \.element.id) { index, device in
+                            ForEach(Array(filteredDevices.enumerated()), id: \.element.id) { index, row in
                                 if index > 0 {
                                     Divider().opacity(0.35).padding(.leading, 52)
                                 }
-                                DeviceGlassRow(device: device)
+                                DeviceGlassRow(row: row)
+                                    .contextMenu { deviceMenu(row.device) }
                             }
                         }
                     }
                     .padding(.vertical, 4)
+                    .frame(maxWidth: .infinity)
                     .liquidGlassCard(cornerRadius: 18)
                 }
             }
@@ -356,16 +468,39 @@ struct MainWindowView: View {
         }
     }
 
+    @ViewBuilder
+    private func deviceMenu(_ device: NetworkDevice) -> some View {
+        if vm.capabilities.rename, device.macAddress != nil {
+            Button("Zmień nazwę...") {
+                renameText = device.name
+                renameDevice = device
+            }
+            Divider()
+        }
+        if let ip = device.ipAddress, !ip.isEmpty {
+            Button("Kopiuj adres IP") { copy(ip, id: "") }
+        }
+        if let mac = device.macAddress {
+            Button("Kopiuj adres MAC") { copy(mac, id: "") }
+        }
+    }
+
     // MARK: - 2. Limity (QoS & Priority)
+
+    private var limitsSubtitle: String {
+        if !vm.capabilities.rateLimits { return "Blokady działają bezpośrednio w routerze — także gdy Mac jest wyłączony." }
+        return "Reguły działają bezpośrednio w routerze — także gdy Mac jest wyłączony"
+            + (vm.capabilities.slowChanges ? " (zapis trwa 1–2 min)." : ".")
+    }
 
     private var limitsView: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 HStack(alignment: .firstTextBaseline) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("Limity prędkości")
+                        Text(vm.capabilities.rateLimits ? "Limity prędkości" : "Blokady urządzeń")
                             .font(.system(size: 28, weight: .bold, design: .rounded))
-                        Text("Reguły QoS działają bezpośrednio w routerze — także gdy Mac jest wyłączony (zapis trwa 1–2 min).")
+                        Text(limitsSubtitle)
                             .font(.subheadline)
                             .foregroundStyle(.secondary)
                     }
@@ -373,19 +508,28 @@ struct MainWindowView: View {
                     Button {
                         Task { await vm.refreshRateLimits() }
                     } label: {
-                        Label("Odśwież limity", systemImage: "arrow.clockwise")
+                        Label("Odśwież", systemImage: "arrow.clockwise")
                     }
                     .liquidGlassButton()
                 }
 
-                if !vm.rateLimitStatus.isEmpty {
+                if !vm.capabilities.rateLimits, let mode = vm.workMode {
+                    Label("Router pracuje w trybie „\(mode)”, w którym nie oferuje limitów prędkości. Blokowanie urządzeń działa normalnie.", systemImage: "info.circle")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .padding(14)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .liquidGlassCard(cornerRadius: 16)
+                }
+
+                if !vm.rateLimitStatus.isEmpty, vm.capabilities.rateLimits || !vm.isOnline {
                     Text(vm.rateLimitStatus)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
 
                 // Priority card
-                VStack(alignment: .leading, spacing: 12) {
+                if vm.capabilities.priority { VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 10) {
                         Image(systemName: vm.hasPriority ? "star.circle.fill" : "star.circle")
                             .font(.title2)
@@ -444,7 +588,7 @@ struct MainWindowView: View {
                     }
                 }
                 .padding(16)
-                .liquidGlassCard(cornerRadius: 20, tint: vm.hasPriority ? .orange.opacity(0.14) : nil)
+                .liquidGlassCard(cornerRadius: 20, tint: vm.hasPriority ? .orange.opacity(0.14) : nil) }
 
                 // Per-device rows
                 VStack(spacing: 10) {
@@ -452,7 +596,7 @@ struct MainWindowView: View {
                         ContentUnavailableView(
                             "Brak urządzeń",
                             systemImage: "speedometer",
-                            description: Text("Po pobraniu urządzeń z routera pojawią się tutaj opcje limitów.")
+                            description: Text("Urządzenia pojawią się tutaj po pobraniu ich z routera.")
                         )
                         .padding(32)
                         .frame(maxWidth: .infinity)
@@ -461,10 +605,12 @@ struct MainWindowView: View {
                         ForEach(vm.rateLimitRows) { row in
                             RateLimitGlassRow(
                                 row: row,
+                                capabilities: vm.capabilities,
                                 isPriorityBusy: vm.isPriorityBusy,
                                 onSave: { Task { await vm.saveRateLimit(row) } },
                                 onRemove: { Task { await vm.removeRateLimit(row) } },
-                                onPriority: { Task { await vm.givePriority(to: row) } }
+                                onPriority: { Task { await vm.givePriority(to: row) } },
+                                onToggleBlock: { blockConfirmRow = row }
                             )
                         }
                     }
@@ -482,7 +628,7 @@ struct MainWindowView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Zarządzanie")
                         .font(.system(size: 28, weight: .bold, design: .rounded))
-                    Text("Dostęp mobilny, autostart macOS, restart routera oraz czyszczenie nieaktywnych urządzeń")
+                    Text("Dostęp mobilny, autostart macOS, restart routera, Wi-Fi oraz nieaktywne urządzenia")
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
@@ -596,15 +742,54 @@ struct MainWindowView: View {
                     }
                 }
 
+                // Wi-Fi bands on/off
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Label("Sygnał Wi-Fi", systemImage: "wifi")
+                            .font(.headline)
+                        Spacer()
+                        Button {
+                            Task { await vm.loadWifiRadios() }
+                        } label: {
+                            Label("Odśwież", systemImage: "arrow.clockwise")
+                        }
+                        .liquidGlassButton()
+                    }
+
+                    Text("Włączanie lub wyłączanie pasm Wi-Fi w routerze (każda zmiana wymaga potwierdzenia).")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+
+                    if !vm.wifiStatusMessage.isEmpty {
+                        Text(vm.wifiStatusMessage)
+                            .font(.caption)
+                            .foregroundStyle(vm.wifiStatusMessage.hasPrefix("Błąd") ? .red : .secondary)
+                    }
+
+                    if !vm.wifiRadios.isEmpty {
+                        VStack(spacing: 0) {
+                            ForEach(Array(vm.wifiRadios.enumerated()), id: \.element.id) { index, radio in
+                                if index > 0 {
+                                    Divider().opacity(0.35).padding(.leading, 44)
+                                }
+                                WifiRadioGlassRow(row: radio, onToggle: { wifiConfirmRow = radio })
+                            }
+                        }
+                        .padding(.vertical, 4)
+                        .liquidGlassCard(cornerRadius: 18)
+                    }
+                }
+
                 // Inactive devices cleanup
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Label("Nieaktywne urządzenia", systemImage: "trash")
+                        Label("Nieaktywne urządzenia", systemImage: vm.capabilities.deviceRemoval ? "trash" : "moon.zzz")
                             .font(.headline)
                         Spacer()
                         HStack(spacing: 8) {
                             Button("Odśwież") { Task { await vm.loadInactiveDevices() } }
                                 .liquidGlassButton()
+                            if vm.capabilities.deviceRemoval {
                             Button("Zaznacz wszystkie") { vm.selectAllInactive() }
                                 .liquidGlassButton()
                             Button("Odznacz") { vm.deselectAllInactive() }
@@ -616,6 +801,7 @@ struct MainWindowView: View {
                             }
                             .tint(.red)
                             .liquidGlassButton(prominent: true)
+                            }
                         }
                     }
 
@@ -638,7 +824,8 @@ struct MainWindowView: View {
                                 if index > 0 {
                                     Divider().opacity(0.35).padding(.leading, 44)
                                 }
-                                InactiveGlassRow(row: row)
+                                InactiveGlassRow(row: row, selectable: vm.capabilities.deviceRemoval)
+                                    .contextMenu { deviceMenu(row.device) }
                             }
                         }
                     }
@@ -650,15 +837,19 @@ struct MainWindowView: View {
         }
     }
 
+    private func copy(_ value: String, id: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+        copiedField = id
+        Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if copiedField == id { copiedField = nil }
+        }
+    }
+
     private func copyButton(value: String, id: String) -> some View {
         Button {
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(value, forType: .string)
-            copiedField = id
-            Task {
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
-                if copiedField == id { copiedField = nil }
-            }
+            copy(value, id: id)
         } label: {
             Image(systemName: copiedField == id ? "checkmark" : "doc.on.doc")
                 .font(.caption)
@@ -737,6 +928,11 @@ private struct MetricGlassCard: View {
 private struct WifiBandGlassCard: View {
     let band: WifiBand
 
+    private var stateColor: Color {
+        let state = band.enabled?.lowercased() ?? ""
+        return state.hasPrefix("wył") || state.hasPrefix("nie") || state.hasPrefix("off") ? .red : .green
+    }
+
     var body: some View {
         HStack(spacing: 12) {
             Image(systemName: "wifi")
@@ -754,8 +950,8 @@ private struct WifiBandGlassCard: View {
                             .font(.caption2.weight(.medium))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1)
-                            .background(.green.opacity(0.18), in: Capsule())
-                            .foregroundStyle(.green)
+                            .background(stateColor.opacity(0.18), in: Capsule())
+                            .foregroundStyle(stateColor)
                     }
                 }
                 Text(band.ssid ?? "–")
@@ -776,36 +972,21 @@ private struct WifiBandGlassCard: View {
 }
 
 private struct DeviceGlassRow: View {
-    let device: NetworkDevice
-
-    private var iconName: String {
-        let conn = (device.connectionType ?? "").lowercased()
-        if conn.contains("eth") || conn.contains("lan") || conn.contains("kab") {
-            return "cable.connector.horizontal"
-        }
-        let name = device.name.lowercased()
-        if name.contains("iphone") || name.contains("pixel") || name.contains("galaxy") || name.contains("android") {
-            return "iphone"
-        }
-        if name.contains("ipad") { return "ipad" }
-        if name.contains("mac") || name.contains("laptop") { return "laptopcomputer" }
-        if name.contains("tv") || name.contains("playstation") || name.contains("xbox") { return "tv" }
-        return "wifi"
-    }
+    @ObservedObject var row: DeviceRow
 
     var body: some View {
         HStack(spacing: 12) {
-            Image(systemName: iconName)
+            Image(systemName: DeviceIcons.symbol(for: row.device))
                 .font(.body)
                 .foregroundStyle(.blue)
                 .frame(width: 30, height: 30)
                 .background(.blue.opacity(0.12), in: Circle())
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(device.name)
+                Text(row.name)
                     .font(.body.weight(.medium))
                     .lineLimit(1)
-                if let conn = device.connectionType, !conn.isEmpty {
+                if let conn = row.connectionType, !conn.isEmpty {
                     Text(conn)
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -815,7 +996,17 @@ private struct DeviceGlassRow: View {
 
             Spacer()
 
-            if let ip = device.ipAddress, !ip.isEmpty {
+            VStack(alignment: .trailing, spacing: 1) {
+                Text("↓ \(row.downloadText)")
+                    .font(.caption.monospacedDigit().weight(row.isActive ? .semibold : .regular))
+                    .foregroundStyle(row.isActive ? .blue : .secondary)
+                Text("↑ \(row.uploadText)")
+                    .font(.caption.monospacedDigit().weight(row.isActive ? .semibold : .regular))
+                    .foregroundStyle(row.isActive ? .pink : .secondary)
+            }
+            .frame(minWidth: 84, alignment: .trailing)
+
+            if let ip = row.ipAddress, !ip.isEmpty {
                 Text(ip)
                     .font(.caption.monospaced())
                     .padding(.horizontal, 8)
@@ -824,7 +1015,7 @@ private struct DeviceGlassRow: View {
                     .textSelection(.enabled)
             }
 
-            if let mac = device.macAddress, !mac.isEmpty {
+            if let mac = row.macAddress, !mac.isEmpty {
                 Text(mac)
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
@@ -834,6 +1025,51 @@ private struct DeviceGlassRow: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
+    }
+}
+
+private struct WifiRadioGlassRow: View {
+    @ObservedObject var row: WifiRadioRow
+    let onToggle: () -> Void
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Image(systemName: row.enabled ? "wifi" : "wifi.slash")
+                .font(.body)
+                .foregroundStyle(row.enabled ? .blue : .red)
+                .frame(width: 30, height: 30)
+                .background((row.enabled ? Color.blue : Color.red).opacity(0.12), in: Circle())
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 8) {
+                    Text("\(row.band) · \(row.ssid)")
+                        .font(.body.weight(.medium))
+                    Text(row.stateText)
+                        .font(.caption2.weight(.semibold))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background((row.enabled ? Color.green : Color.red).opacity(0.16), in: Capsule())
+                        .foregroundStyle(row.enabled ? .green : .red)
+                }
+                if !row.message.isEmpty {
+                    HStack(spacing: 6) {
+                        if row.isBusy { ProgressView().controlSize(.small) }
+                        Text(row.message)
+                            .font(.caption)
+                            .foregroundStyle(row.message.hasPrefix("Błąd") ? .red : .secondary)
+                    }
+                }
+            }
+
+            Spacer()
+
+            Button(row.toggleText, action: onToggle)
+                .tint(row.enabled ? .red : .blue)
+                .liquidGlassButton(prominent: !row.enabled)
+                .disabled(row.isBusy)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
     }
 }
 
@@ -861,15 +1097,22 @@ private struct RateInputField: View {
 
 private struct RateLimitGlassRow: View {
     @ObservedObject var row: RateLimitRow
+    let capabilities: RouterCapabilities
     let isPriorityBusy: Bool
     let onSave: () -> Void
     let onRemove: () -> Void
     let onPriority: () -> Void
+    let onToggleBlock: () -> Void
 
     var body: some View {
         HStack(spacing: 14) {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
+                    if row.isBlocked {
+                        Image(systemName: "hand.raised.fill")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
                     if row.isPriority {
                         Image(systemName: "star.fill")
                             .font(.caption)
@@ -881,9 +1124,9 @@ private struct RateLimitGlassRow: View {
                 Text(row.meta)
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                Text(row.currentText)
-                    .font(.caption.weight(row.hasLimit || row.isPriority ? .semibold : .regular))
-                    .foregroundStyle(row.isPriority ? .orange : (row.hasLimit ? .blue : .secondary))
+                Text(capabilities.rateLimits ? row.currentText : row.blockText)
+                    .font(.caption.weight(row.isBlocked || row.hasLimit || row.isPriority ? .semibold : .regular))
+                    .foregroundStyle(row.isBlocked ? .red : (row.isPriority ? .orange : (row.hasLimit ? .blue : .secondary)))
                 if !row.message.isEmpty {
                     HStack(spacing: 6) {
                         if row.isBusy { ProgressView().controlSize(.small) }
@@ -898,6 +1141,7 @@ private struct RateLimitGlassRow: View {
             Spacer()
 
             HStack(spacing: 8) {
+                if capabilities.rateLimits {
                 RateInputField(symbol: "arrow.down", color: .blue, placeholder: "–", text: $row.downloadText)
                 RateInputField(symbol: "arrow.up", color: .pink, placeholder: "–", text: $row.uploadText)
                 Text("Mb/s")
@@ -911,8 +1155,9 @@ private struct RateLimitGlassRow: View {
                     Button("Usuń", action: onRemove)
                         .liquidGlassButton()
                 }
+                }
 
-                if !row.isPriority {
+                if capabilities.priority && !row.isPriority {
                     Button {
                         onPriority()
                     } label: {
@@ -921,25 +1166,42 @@ private struct RateLimitGlassRow: View {
                     .liquidGlassButton()
                     .disabled(isPriorityBusy)
                 }
+
+                if capabilities.blocking {
+                Button(role: row.isBlocked ? nil : .destructive) {
+                    onToggleBlock()
+                } label: {
+                    Label(row.isBlocked ? "Odblokuj" : "Zablokuj", systemImage: row.isBlocked ? "checkmark.shield" : "hand.raised")
+                }
+                .tint(row.isBlocked ? .green : .red)
+                .liquidGlassButton(prominent: !row.isBlocked && capabilities.rateLimits)
+                }
             }
             .disabled(row.isBusy)
         }
         .padding(14)
         .liquidGlassCard(
             cornerRadius: 16,
-            tint: row.isPriority ? .orange.opacity(0.10) : (row.hasLimit ? .blue.opacity(0.08) : nil)
+            tint: row.isBlocked ? .red.opacity(0.12) : (row.isPriority ? .orange.opacity(0.10) : (row.hasLimit ? .blue.opacity(0.08) : nil))
         )
     }
 }
 
 private struct InactiveGlassRow: View {
     @ObservedObject var row: ManagedDeviceRow
+    let selectable: Bool
 
     var body: some View {
         HStack(spacing: 12) {
-            Toggle("", isOn: $row.isSelected)
-                .toggleStyle(.checkbox)
-                .labelsHidden()
+            if selectable {
+                Toggle("", isOn: $row.isSelected)
+                    .toggleStyle(.checkbox)
+                    .labelsHidden()
+            } else {
+                Image(systemName: DeviceIcons.symbol(for: row.device))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24)
+            }
             VStack(alignment: .leading, spacing: 1) {
                 Text(row.name)
                     .font(.body.weight(.medium))
@@ -960,63 +1222,5 @@ private struct InactiveGlassRow: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
-    }
-}
-
-struct SettingsSheetView: View {
-    @State var settings: AppSettings
-    let onSave: (AppSettings) -> Void
-    let onCancel: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 10) {
-                Image(systemName: "gearshape.2.fill")
-                    .font(.title2)
-                    .foregroundStyle(.blue)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text("Ustawienia Router Monitor")
-                        .font(.title3.bold())
-                    Text("Połączenie z panelem routera i serwer WWW dla telefonu")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-
-            Form {
-                Section("Router") {
-                    TextField("Adres routera", text: $settings.baseAddress)
-                    TextField("Login", text: $settings.username)
-                    SecureField("Hasło", text: $settings.password)
-                    TextField("Interwał odpytywania (s, min 5)", value: $settings.pollIntervalSeconds, format: .number)
-                }
-                Section("Dostęp z telefonu (LAN)") {
-                    Toggle("Włącz serwer WWW", isOn: $settings.webServerEnabled)
-                    TextField("Port serwera WWW", value: $settings.webServerPort, format: .number)
-                    TextField("PIN (6 cyfr)", text: Binding(
-                        get: { settings.webPin ?? "" },
-                        set: { settings.webPin = $0.isEmpty ? nil : $0 }
-                    ))
-                }
-            }
-            .formStyle(.grouped)
-
-            Text(AppSettings.settingsURL.path)
-                .font(.caption2.monospaced())
-                .foregroundStyle(.secondary)
-                .textSelection(.enabled)
-
-            HStack {
-                Spacer()
-                Button("Anuluj", action: onCancel)
-                    .liquidGlassButton()
-                Button("Zapisz i zastosuj") {
-                    onSave(settings)
-                }
-                .liquidGlassButton(prominent: true)
-            }
-        }
-        .padding(20)
-        .frame(width: 490)
     }
 }

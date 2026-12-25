@@ -21,6 +21,9 @@ if [ -d "$BIN_DIR/RouterMonitorMac_RouterMonitorApp.bundle" ]; then
   cp -R "$BIN_DIR/RouterMonitorMac_RouterMonitorApp.bundle" "$APP_DIR/Contents/Resources/"
 fi
 cp "$ROOT_DIR/Sources/RouterMonitorApp/Resources/index.html" "$APP_DIR/Contents/Resources/index.html"
+if [ -f "$ROOT_DIR/Sources/RouterMonitorApp/Resources/AppIcon.icns" ]; then
+  cp "$ROOT_DIR/Sources/RouterMonitorApp/Resources/AppIcon.icns" "$APP_DIR/Contents/Resources/AppIcon.icns"
+fi
 
 cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -31,6 +34,8 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <string>pl</string>
     <key>CFBundleExecutable</key>
     <string>RouterMonitor</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>pl.pokjump.routermonitor</string>
     <key>CFBundleInfoDictionaryVersion</key>
@@ -40,15 +45,17 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>2.0.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>2</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSLocalNetworkUsageDescription</key>
+    <string>Router Monitor łączy się z panelem routera i udostępnia podgląd telefonom w tej samej sieci.</string>
     <key>NSAppTransportSecurity</key>
     <dict>
         <key>NSAllowsLocalNetworking</key>
@@ -60,8 +67,12 @@ cat > "$APP_DIR/Contents/Info.plist" <<'PLIST'
 </plist>
 PLIST
 
-echo "==> Ad-hoc signing RouterMonitor.app..."
-codesign --force --deep --sign - "$APP_DIR"
+# A real certificate keeps macOS permissions (Keychain, local network, notifications) across rebuilds;
+# with an ad-hoc signature macOS sees every build as a different app and asks again.
+IDENTITY="${CODESIGN_IDENTITY:-$(security find-identity -v -p codesigning | sed -n 's/.*) \([0-9A-F]\{40\}\) "Apple Development.*/\1/p' | head -1)}"
+echo "==> Signing RouterMonitor.app (${IDENTITY:-ad-hoc})..."
+codesign --force --deep --sign "${IDENTITY:--}" "$APP_DIR"
+codesign --verify --strict "$APP_DIR"
 
 echo "==> Done!"
 echo "    App bundle: $APP_DIR"

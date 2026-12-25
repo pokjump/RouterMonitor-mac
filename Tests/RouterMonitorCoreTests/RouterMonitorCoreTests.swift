@@ -147,4 +147,48 @@ final class RouterMonitorCoreTests: XCTestCase {
         """
         XCTAssertEqual(try RebootPageParser.parseActionKey(html: html), "rbt-42")
     }
+
+    func testConnectionSummaryParser() {
+        let html = """
+        <div id='totallines'>2</div>
+        <a href='?p=1'>1</a><a href='?p=3'>3</a>
+        <table>
+          <tr class='formRow'>
+            <td>1</td><td>TCP</td><td>192.168.1.38:51234</td><td>1.2.3.4:51234</td><td>93.184.216.34:443</td>
+            <td>ESTABLISHED</td><td>3600</td><td>12000/450000</td><td>10/20</td>
+          </tr>
+        </table>
+        """
+        XCTAssertTrue(ConnectionSummaryParser.isConnectionPage(html))
+        XCTAssertEqual(ConnectionSummaryParser.parsePageCount(html), 3)
+        let rows = ConnectionSummaryParser.parseRows(html)
+        XCTAssertEqual(rows.count, 1)
+        XCTAssertEqual(rows[0].protocolName, "TCP")
+        XCTAssertEqual(rows[0].lanIp, "192.168.1.38")
+        XCTAssertEqual(rows[0].txBytes, 12000)
+        XCTAssertEqual(rows[0].rxBytes, 450000)
+    }
+
+    func testWifiPageParserAndFormFields() throws {
+        let html = """
+        <label class="panel">Wi-Fi - Sieć główna (5 GHz)</label>
+        <form method="post">
+          <input type="hidden" name="action__key" value="k1">
+          <input type="radio" name="enable" value="true" checked>
+          <input type="radio" name="enable" value="false">
+          <input type="text" name="ssid" value="Dom5G">
+          <input type="checkbox" name="wpsMode" value="pbc" checked>
+          <input type="checkbox" name="wpsMode" value="pin" checked>
+        </form>
+        """
+        let radio = try AdbVV5822Provider.parseWifiPage(id: 3, html: html)
+        XCTAssertEqual(radio.id, 3)
+        XCTAssertEqual(radio.band, "5GHz")
+        XCTAssertEqual(radio.ssid, "Dom5G")
+        XCTAssertTrue(radio.enabled)
+
+        let fields = try QosPageParser.readFormFields(html: html)
+        let wpsValues = fields.filter { $0.0 == "wpsMode" }.map(\.1)
+        XCTAssertEqual(wpsValues, ["pbc", "pin"])
+    }
 }

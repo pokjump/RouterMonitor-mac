@@ -13,6 +13,8 @@ final class WebServer: @unchecked Sendable {
     private let provider: RouterProvider
     private let polling: PollingService
     private let rateLimits: RateLimitService
+    private let usage: TrafficUsageService
+    private let exclusions: [InactiveExclusion]
     private let logger: RouterLogger
     let port: UInt16
     private let pin: String
@@ -37,6 +39,8 @@ final class WebServer: @unchecked Sendable {
         provider: RouterProvider,
         polling: PollingService,
         rateLimits: RateLimitService,
+        usage: TrafficUsageService,
+        exclusions: [InactiveExclusion],
         port: Int,
         pin: String,
         logger: RouterLogger
@@ -44,6 +48,8 @@ final class WebServer: @unchecked Sendable {
         self.provider = provider
         self.polling = polling
         self.rateLimits = rateLimits
+        self.usage = usage
+        self.exclusions = exclusions
         self.port = UInt16(clamping: port)
         self.pin = pin
         self.logger = logger
@@ -189,9 +195,12 @@ final class WebServer: @unchecked Sendable {
             )
 
         case ("GET", "/api/state"):
+            usage.touch()
             return .json(buildState())
 
         case ("POST", "/api/retry"):
+            usage.touch()
+            await provider.resume()
             await polling.pollNow()
             return .json(buildState())
 
@@ -208,8 +217,10 @@ final class WebServer: @unchecked Sendable {
         case ("GET", "/api/inactive"):
             do {
                 let all = try await provider.getAllKnownDevices()
+                let removable = provider.capabilities.deviceRemoval
                 let inactive = all
-                    .filter { $0.isConnected == false && $0.hostId != nil }
+                    .filter { $0.isConnected == false && ($0.hostId != nil || !removable) }
+                    .excluding(exclusions)
                     .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
                     .map(Self.deviceDto)
                 return .json(inactive)
@@ -235,6 +246,7 @@ final class WebServer: @unchecked Sendable {
                     "name": e.name,
                     "online": e.isOnline,
                     "priority": e.isPriority,
+                    "blocked": e.isBlocked,
                 ]
                 dict["ip"] = e.ipAddress ?? NSNull()
                 dict["downKbps"] = e.downloadKbps ?? NSNull()
@@ -303,6 +315,73 @@ final class WebServer: @unchecked Sendable {
                 return .json(["error": error.localizedDescription], status: 502)
             }
 
+        case ("POST", "/api/block"):
+            guard let body = try? JSONDecoder().decode(BlockRequest.self, from: req.body),
+                  let mac = body.mac?.trimmingCharacters(in: .whitespacesAndNewlines), !mac.isEmpty,
+                  let blocked = body.blocked
+            else {
+                return .json(["error": "Nieprawidłowe dane blokady."], status: 400)
+            }
+            do {
+                try await rateLimits.setBlocked(mac: mac, blocked: blocked)
+                logger.warning("WebServer", "\(blocked ? "Zablokowano" : "Odblokowano") internet z telefonu (\(remoteIp)) dla \(mac).")
+                return HTTPResponse(status: 200, reason: "OK")
+            } catch {
+                logger.error("WebServer", "Nie udało się zmienić blokady dla \(mac) (żądanie z telefonu).", error: error)
+                return .json(["error": error.localizedDescription], status: 502)
+            }
+
+        case ("POST", "/api/rename"):
+            guard let body = try? JSONDecoder().decode(RenameRequest.self, from: req.body),
+                  let mac = body.mac?.trimmingCharacters(in: .whitespacesAndNewlines), !mac.isEmpty,
+                  let name = body.name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty
+            else {
+                return .json(["error": "Podaj nazwę urządzenia."], status: 400)
+            }
+            do {
+                try await provider.renameDevice(mac: mac, name: name)
+                logger.warning("WebServer", "Zmieniono nazwę \(mac) na „\(name)” z telefonu (\(remoteIp)).")
+                await polling.pollNow()
+                return HTTPResponse(status: 200, reason: "OK")
+            } catch {
+                logger.error("WebServer", "Nie udało się zmienić nazwy \(mac) (żądanie z telefonu).", error: error)
+                return .json(["error": error.localizedDescription], status: 502)
+            }
+
+        case ("GET", "/api/wifi"):
+            do {
+                let radios = try await provider.getWifiRadios()
+                let list: [[String: Any]] = radios.map { r in
+                    [
+                        "id": r.id,
+                        "band": r.band,
+                        "ssid": r.ssid ?? NSNull(),
+                        "enabled": r.enabled,
+                        "open": r.isOpen,
+                    ]
+                }
+                return .json(list)
+            } catch {
+                logger.error("WebServer", "Nie udało się wczytać stanu Wi-Fi (żądanie z telefonu).", error: error)
+                return .json(["error": error.localizedDescription], status: 502)
+            }
+
+        case ("POST", "/api/wifi"):
+            guard let body = try? JSONDecoder().decode(WifiRequest.self, from: req.body),
+                  let id = body.id,
+                  let enabled = body.enabled
+            else {
+                return .json(["error": "Nieprawidłowe dane Wi-Fi."], status: 400)
+            }
+            do {
+                try await provider.setWifiRadioEnabled(id: id, enabled: enabled)
+                logger.warning("WebServer", "\(enabled ? "Włączono" : "Wyłączono") Wi-Fi (if=\(id)) z telefonu (\(remoteIp)).")
+                return HTTPResponse(status: 200, reason: "OK")
+            } catch {
+                logger.error("WebServer", "Nie udało się zmienić stanu Wi-Fi (żądanie z telefonu).", error: error)
+                return .json(["error": error.localizedDescription], status: 502)
+            }
+
         default:
             if req.method == "POST", let hostId = Self.parseDeleteHostId(path) {
                 do {
@@ -359,7 +438,13 @@ final class WebServer: @unchecked Sendable {
     }
 
     private func buildState() -> [String: Any] {
-        stateLock.withLock {
+        let c = provider.capabilities
+        let caps: [String: Any] = [
+            "limits": c.rateLimits, "priority": c.priority, "blocking": c.blocking, "blockDisconnects": c.blockDisconnects,
+            "removal": c.deviceRemoval, "rename": c.rename, "slow": c.slowChanges,
+        ]
+        let total = c.deviceRates ? usage.total : nil
+        return stateLock.withLock {
             let o = overview
             let formatter = DateFormatter()
             formatter.dateFormat = "HH:mm:ss"
@@ -370,14 +455,28 @@ final class WebServer: @unchecked Sendable {
                 .map { b in
                     [
                         "title": b.title,
+                        "state": b.enabled ?? NSNull(),
                         "ssid": b.ssid ?? NSNull(),
                         "encryption": b.encryption ?? NSNull(),
                     ]
                 } ?? []
 
-            let sortedDevices = devices
+            let usageUpdatedAt = usage.updatedAt
+            let usageMap = usageUpdatedAt == nil ? nil : usage.current
+            let sortedDevices: [[String: Any]] = devices
                 .sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
-                .map(Self.deviceDto)
+                .map { d in
+                    let u = TrafficUsageService.lookup(usageMap, deviceIp: d.ipAddress)
+                    return [
+                        "hostId": d.hostId ?? NSNull(),
+                        "name": d.name,
+                        "ip": d.ipAddress ?? NSNull(),
+                        "mac": d.macAddress ?? NSNull(),
+                        "connection": d.connectionType ?? NSNull(),
+                        "downBps": u?.downloadBps ?? NSNull(),
+                        "upBps": u?.uploadBps ?? NSNull(),
+                    ]
+                }
 
             return [
                 "online": isOnline,
@@ -389,10 +488,14 @@ final class WebServer: @unchecked Sendable {
                 "wanIp": o?.wanIp ?? NSNull(),
                 "gateway": o?.gateway ?? NSNull(),
                 "dns": o?.dns ?? NSNull(),
-                "downstream": o?.find("transfer pobiera", "downstream", "download") ?? NSNull(),
-                "upstream": o?.find("transfer wysył", "upstream", "upload") ?? NSNull(),
+                "downstream": o?.find("transfer pobiera", "downstream", "download") ?? total.map { TrafficUsageService.format($0.downloadBps) } ?? NSNull(),
+                "upstream": o?.find("transfer wysył", "upstream", "upload") ?? total.map { TrafficUsageService.format($0.uploadBps) } ?? NSNull(),
+                "workMode": o?.workMode ?? NSNull(),
+                "isGateway": o?.isGateway ?? true,
+                "caps": caps,
                 "wifi": wifi,
                 "devices": sortedDevices,
+                "usageUpdated": usageUpdatedAt.map { formatter.string(from: $0) } ?? NSNull(),
             ]
         }
     }
@@ -420,7 +523,7 @@ final class WebServer: @unchecked Sendable {
     private func onPollFailed(error: Error) {
         stateLock.withLock {
             self.isOnline = false
-            self.statusMessage = "Błąd połączenia: \(error.localizedDescription)"
+            self.statusMessage = error.connectionStatusText
         }
     }
 
@@ -632,5 +735,20 @@ final class WebServer: @unchecked Sendable {
         let mac: String?
         let othersDownKbps: Int?
         let othersUpKbps: Int?
+    }
+
+    private struct BlockRequest: Decodable {
+        let mac: String?
+        let blocked: Bool?
+    }
+
+    private struct RenameRequest: Decodable {
+        let mac: String?
+        let name: String?
+    }
+
+    private struct WifiRequest: Decodable {
+        let id: Int?
+        let enabled: Bool?
     }
 }

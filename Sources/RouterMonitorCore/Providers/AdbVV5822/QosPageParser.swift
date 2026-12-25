@@ -46,12 +46,22 @@ public enum QosPageParser {
     }
 
     public static func readFormDefaults(html: String) throws -> [String: String] {
+        var fields: [String: String] = [:]
+        for (name, value) in try readFormFields(html: html) {
+            fields[name] = value
+        }
+        return fields
+    }
+
+    /// Like `readFormDefaults`, but keeps every value in form order - forms with several
+    /// same-named checkboxes (e.g. the Wi-Fi page's "wpsMode") need all of them resent.
+    public static func readFormFields(html: String) throws -> [(String, String)] {
         guard let doc = HTMLDocument(html: html),
               let form = doc.selectSingleNode("//form[@method='post' or @method='POST']") else {
             throw RouterError("Na stronie routera nie znaleziono formularza do zapisu.")
         }
 
-        var fields: [String: String] = [:]
+        var fields: [(String, String)] = []
         for input in form.selectNodes(".//input[@name]") {
             let name = input.attribute("name") ?? ""
             let type = (input.attribute("type") ?? "text").lowercased()
@@ -61,10 +71,10 @@ public enum QosPageParser {
                 break
             case "radio", "checkbox":
                 if input.hasAttribute("checked") {
-                    fields[name] = (type == "checkbox" && value.isEmpty) ? "on" : value
+                    fields.append((name, (type == "checkbox" && value.isEmpty) ? "on" : value))
                 }
             default:
-                fields[name] = value
+                fields.append((name, value))
             }
         }
 
@@ -72,7 +82,7 @@ public enum QosPageParser {
             let name = select.attribute("name") ?? ""
             let options = select.selectNodes(".//option")
             let chosen = options.first(where: { $0.hasAttribute("selected") }) ?? options.first
-            fields[name] = chosen?.attribute("value") ?? ""
+            fields.append((name, chosen?.attribute("value") ?? ""))
         }
 
         return fields
